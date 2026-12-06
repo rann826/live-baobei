@@ -421,7 +421,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-11-20 20:15（涉零模式没填直播时间时，报备里也会写入「辛苦老师配置此刻-24:00：…」 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-06 10:05（修复：值班表更新后网页读不出当班人，缓存加时效自动重拉 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -2170,7 +2170,10 @@
         return '@安娜(peixi) @阿菲(mengna02) ' + tail;
     }
     function dutyCacheKey() { return 'liveDutyCache_v1'; }
-    function restoreDutyCache() {
+    // strict=true（首次加载）：缓存超过 30 分钟视为过期 → 强制重拉线上。
+    // 否则早上的残缺表（如只有 00:00-09:00）会被当成「当天有效」用一整天，过 09:00 就读不出值班。
+    // strict=false（拉取失败兜底）：只要是当天的表就用，不丢弃。
+    function restoreDutyCache(strict) {
         try {
             const raw = localStorage.getItem(dutyCacheKey());
             if (!raw) return false;
@@ -2178,6 +2181,10 @@
             const live = (j && j.data && j.data.live) || null;
             if (!live || !live.length) return false;
             if (j.data.date && j.data.date !== dutyTodayKey()) return false;   // 只认当天的表
+            if (strict !== false) {
+                const savedAt = Number(j.savedAt) || 0;
+                if (savedAt && (Date.now() - savedAt) > 30 * 60 * 1000) return false;
+            }
             dutyData = j.data;
             return true;
         } catch (e) { return false; }
@@ -2201,7 +2208,7 @@
         return true;
     }
     async function loadDutyData(force) {
-        if (!force && restoreDutyCache()) { buildDutyOptions(); renderDutyRow(); return true; }
+        if (!force && restoreDutyCache(true)) { buildDutyOptions(); renderDutyRow(); return true; }
         const url = LIVE_DUTY_URL;
         try {
             const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -2214,8 +2221,8 @@
             if (!applyDutyPayload(j)) throw new Error('值班表格式不对');
             return true;
         } catch (e) {
-            // 拉不到就用当天缓存（如果有）；否则显示「未获取」，@ 列表退回原样
-            restoreDutyCache();
+            // 拉不到就用当天缓存（不挑时效）；否则显示「未获取」，@ 列表退回原样
+            restoreDutyCache(false);
             buildDutyOptions();
             renderDutyRow();
             return false;
@@ -2322,6 +2329,9 @@
         }
         // 每分钟重算一次（跨整点自动换人），值班人变了才重出模板
         setInterval(function () { renderDutyRow(); onDutyChanged(); }, 60000);
+        // 每 10 分钟静默重拉一次线上值班表：抓取脚本会定时更新（早/中/晚各一次），
+        // 页面常开不刷新时也能自动跟上最新班次（如早上只有 00-09、上午补出 09-12 之后的班）
+        setInterval(function () { loadDutyData(true); }, 10 * 60 * 1000);
         loadDutyData(false);
     })();
     const accountSelector = document.getElementById('accountSelector');
@@ -2971,11 +2981,12 @@
             return;
         }
         // 黑名单模式：不管哪家媒体，判定为黑名单就走黑名单模板（只报标题/简介 + 互动区弹幕/营收礼物道具 + @三人）
-        // 「及信息修改」后缀：仅央媒完整口径 + 有拉流时加；普通媒体就算给了拉流地址也不输出修改信息模板（2026-11-05 用户要求）
+        // 「及信息修改」后缀：五家央媒（央视新闻/新华社/人民日报/中国网直播/央视财经）无论有无拉流、无论怎么识别，恒加此
+        // 后缀（2026-11-25 用户要求「无论何时都是这套模板」）；普通媒体就算给了拉流地址也不输出修改信息模板（2026-11-05 用户要求）
         const blacklistMode = !pureMode;
         const headTag = blacklistMode
             ? '黑名单模式互动管控'
-            : ((pureMode ? '政媒纯净模式互动管控' : '黑名单模式互动管控') + (!simplified && hasRtmp ? '及信息修改' : ''));
+            : ((pureMode ? '政媒纯净模式互动管控' : '黑名单模式互动管控') + (!simplified ? '及信息修改' : ''));
 
         // 弹幕互动：关（识别/手动选关闭互动）→「关」；有策略→「开，<策略名>」；否则「开」
         const danmuVal = interactState.danmuOff ? '关' : (interactState.policy ? ('开，' + interactState.policy) : '开');
@@ -3303,7 +3314,10 @@
             .trim();
     }
     function parseInteractLine(line) {
-        const raw = String(line || '').trim();
+        let raw = String(line || '').trim();
+        if (!raw) return null;
+        // 句末标点（。！？）不影响短句识别，先剥掉再判断，避免「弹幕开，礼物关。」被整行放弃
+        raw = raw.replace(/[。！？!?]+$/, '').trim();
         if (!raw) return null;
         // 只认短句，长段落（通稿正文里提到“互动/礼物”）不参与，避免误伤简介
         if (raw.length > 26 || /[。！？!?]/.test(raw)) return null;
@@ -3391,7 +3405,20 @@
             // 上一份报备回贴时的 @ 行直接跳过
             if (/^@\s*安娜|^@\s*阿菲/.test(line)) { st.current = null; continue; }
             // 互动需求（弹幕互动/评论/礼物/飘屏/禁言策略）→ 记录到 st.interact，不混进简介
-            const itr = parseInteractLine(line);
+            // 长行尾部粘连的短互动句（如简介末尾紧跟「弹幕开，礼物关」）先剥离出来单独识别，
+            // 否则整行超 26 字会被 parseInteractLine 放弃 → 礼物开关退回默认「开」（2026-12-06 用户案例）
+            let itr = parseInteractLine(line);
+            if (!itr && line.length > 26) {
+                const tail = line.match(/[，,；;、\s]+([^，,；;、\s]{1,26})$/);
+                if (tail && parseInteractLine(tail[1])) {
+                    const parts = parseInteractLine(tail[1]);
+                    // 只有尾部短句确实命中互动关键词才算，正文主体原样保留
+                    if (parts && (parts.danmu || parts.gift || parts.policy || parts.sc !== null || parts.cart !== null)) {
+                        itr = parts;
+                        line = line.slice(0, line.lastIndexOf(tail[1])).trim();
+                    }
+                }
+            }
             if (itr) {
                 if (itr.danmu) st.interact.danmu = itr.danmu;
                 if (itr.gift) {
@@ -5043,7 +5070,31 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-11-20 20:15<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-06 10:05<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复：值班表明明更新了，网页却读不出当班人</b>。值班速览上午会补抓出当天班次（如早上只有 00-09，09:47 补出 09-12 之后），但网页 localStorage 缓存<b>只认日期、不认时效</b>，早上的残缺表被当成「当天有效」用一整天，过 09:00 就显示「当前时段未排班」。现在缓存<b>超过 30 分钟自动失效重拉</b>，页面常开时每 10 分钟也会静默刷新一次，跨时段自动跟上最新班次。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item">
+        <div class="cl-date">2026-12-06 09:45</div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复：写了「礼物关」却输出「营收礼物道具：开」</b>。当互动说明<b>粘在简介末尾同一行</b>、或末尾带句号（如 <code>弹幕开，礼物关。</code>）时，整行因超长/含标点被识别逻辑跳过，礼物开关退回默认「开」。现在会从长正文尾部自动剥离这类短互动句单独识别，并忽略句末标点——独立成行、粘在简介后、带句号三种写法都能正确识别「礼物关」。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item">
+        <div class="cl-date">2026-11-25 03:30</div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复：央媒开头标题缺「及信息修改」</b>。此前只有填了拉流地址才加这个后缀——用「🔗 链接识别」只拿到标题/简介时，开头就变成【政媒纯净模式互动管控】（像纯报备）。现在<b>央视新闻、新华社、人民日报、中国网直播、央视财经</b>这五家<b>无论有无拉流、无论用哪种识别方式</b>，恒输出【政媒纯净模式互动管控及信息修改】+【直播推拉流技术需求报备】整套模板。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item">
+        <div class="cl-date">2026-11-20 20:15</div>
         <div class="cl-body">
             <ul>
                 <li><b>涉零模式没填开播时间时，报备里也带上配置句</b>：输出中直接写 <code>辛苦老师配置此刻-24:00：首黑、全公域xl、禁止上下滑</code>（此前只有顶部弹提醒、报备里没有这行）。补上开播时间后会自动算成具体时段，如 <code>12:00-18:30</code>。</li>
