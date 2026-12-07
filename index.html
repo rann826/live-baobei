@@ -421,7 +421,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-06 10:05（修复：值班表更新后网页读不出当班人，缓存加时效自动重拉 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-07 09:32（加固：值班表反复读不出当班人，三层提速+绕CDN · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -2131,6 +2131,19 @@
         return names;
     }
     function dutyOnDutyNow() { return dutyOnDutyAt(new Date()); }
+    // 表是否残缺/过期：当前时刻已过表里「最晚班次的终点」。完整表覆盖全天不会命中；
+    // 早上只抓到 00-09 的残缺表在 09:00 之后就会命中 → 需要加速重拉、提示用户（2026-12-07 加固）
+    function dutyLooksStale() {
+        if (!dutyData || !Array.isArray(dutyData.live) || !dutyData.live.length) return false;
+        const d = new Date(), nMin = d.getHours() * 60 + d.getMinutes();
+        let maxEnd = 0;
+        dutyData.live.forEach(function (it) {
+            let e = dutyToMin(it && it.end);
+            if (e === 0) e = 1440;                       // 00:00 当 24:00
+            if (e !== null && e > maxEnd) maxEnd = e;
+        });
+        return nMin >= maxEnd;
+    }
     function dutyNextShift() {
         if (!dutyData || !Array.isArray(dutyData.live)) return null;
         const d = new Date();
@@ -2209,7 +2222,9 @@
     }
     async function loadDutyData(force) {
         if (!force && restoreDutyCache(true)) { buildDutyOptions(); renderDutyRow(); return true; }
-        const url = LIVE_DUTY_URL;
+        // 每次拉都带随机 query：GitHub Pages 的 CDN 会缓存固定 URL 数分钟，即使 no-store 也可能拿到旧版。
+        // 随机 query 让每次请求都是新 URL，绕过 CDN 缓存，第一时间拿到刚上传的完整班表（2026-12-07 加固）
+        const url = LIVE_DUTY_URL + (LIVE_DUTY_URL.indexOf('?') >= 0 ? '&' : '?') + '_t=' + Date.now();
         try {
             const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
             const timer = ctrl ? setTimeout(function () { ctrl.abort(); }, 8000) : null;
@@ -2264,7 +2279,10 @@
         }
         if (!names.length) {
             dot.className = 'duty-dot off';
-            txt.innerHTML = '当班直播审核：<b>当前时段未排班</b>' + (stale ? ' <span class="duty-warn">' + stale + '</span>' : '');
+            // 残缺表特征：当前时刻已过表里最晚班次 → 多半是早上速览还没补抓全，而非真的没班
+            const incomplete = (!stale && dutyLooksStale())
+                ? ' <span class="duty-warn">值班表可能还没补抓全（早班先出、全天班次稍后补），已自动加快刷新，稍等或点「刷新」</span>' : '';
+            txt.innerHTML = '当班直播审核：<b>当前时段未排班</b>' + (stale ? ' <span class="duty-warn">' + stale + '</span>' : incomplete);
             return;
         }
         dot.className = 'duty-dot';
@@ -2329,9 +2347,15 @@
         }
         // 每分钟重算一次（跨整点自动换人），值班人变了才重出模板
         setInterval(function () { renderDutyRow(); onDutyChanged(); }, 60000);
-        // 每 10 分钟静默重拉一次线上值班表：抓取脚本会定时更新（早/中/晚各一次），
-        // 页面常开不刷新时也能自动跟上最新班次（如早上只有 00-09、上午补出 09-12 之后的班）
-        setInterval(function () { loadDutyData(true); }, 10 * 60 * 1000);
+        // 静默重拉线上值班表（自调度，间隔动态）：正常 10 分钟一次；一旦当前时段无人且表残缺
+        // （早班先出、全天未补），加速到 2 分钟一次，直到拉到覆盖当前时段的完整表，不再干等下一轮定时同步（2026-12-07 加固）
+        (function scheduleDutyReload() {
+            const needFaster = !dutyCurrentNames().length && dutyLooksStale();
+            const delay = needFaster ? 2 * 60 * 1000 : 10 * 60 * 1000;
+            setTimeout(function () {
+                loadDutyData(true).then(scheduleDutyReload, scheduleDutyReload);
+            }, delay);
+        })();
         loadDutyData(false);
     })();
     const accountSelector = document.getElementById('accountSelector');
@@ -2706,10 +2730,13 @@
 
     // ---- 互动开关 / 管控策略 下拉 ----
     // 由 UI 选项推导实际开关（关闭互动 = 弹幕+礼物都关；关闭礼物 = 只关礼物/飘屏）
-    function interactStateFromPolicy(v) {
+    // base：切换前的当前状态。禁言等级属于「弹幕互动策略」维度，和礼物开关相互独立——
+    // 选禁言等级时只改 policy，礼物/弹幕开关必须沿用 base，否则会把识别出的「礼物关」冲成「开」（2026-12-07 用户案例）
+    function interactStateFromPolicy(v, base) {
+        const cur = base || { danmuOff: false, giftOff: false, policy: '' };
         if (v === '关闭互动') return { danmuOff: true, giftOff: true, policy: '' };
         if (v === '关闭礼物') return { danmuOff: false, giftOff: true, policy: '' };
-        if (v && v !== 'custom') return { danmuOff: false, giftOff: false, policy: v };
+        if (v && v !== 'custom') return { danmuOff: cur.danmuOff, giftOff: cur.giftOff, policy: v };
         return { danmuOff: false, giftOff: false, policy: '' };
     }
     // 当前账号是否按纯净模式报备（三家央媒恒纯净；其他账号只认实测/人工指定结果）
@@ -2757,8 +2784,9 @@
         policyBtn.classList.toggle('is-close', closed && interactPolicy !== '关闭礼物');
     }
     function setInteractPolicy(value, silent) {
+        const prev = interactState;   // 保留切换前开关，供禁言等级这类「只改策略」的选项沿用
         interactPolicy = value || '';
-        interactState = interactStateFromPolicy(interactPolicy);
+        interactState = interactStateFromPolicy(interactPolicy, prev);
         refreshPolicyUI();
         generateOutput();
         if (!silent) {
@@ -5070,7 +5098,23 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-06 10:05<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-07 09:32<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>加固：值班表反复读不出当班人（早上补抓窗口）</b>。根因是早上速览先只抓到夜班（00-09），全天班次 09:00 后才补出，而同步每 3 小时一次、网页又缓存了 CDN 旧版——三重时序叠加。现已三层加固：① 自动同步从每 3 小时加密到 <b>每小时一次</b>（早班窗口 09:00/09:30 更密）；② 同步脚本检测到「表还没覆盖当前时段」时<b>每 60 秒重读补抓、最多 5 轮</b>，单次就能追上；③ 网页拉值班表<b>带随机参数绕开 CDN 缓存</b>，且发现表残缺时<b>自动加快刷新到 2 分钟</b>并给出「还没补抓全」提示，不再干等。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item">
+        <div class="cl-date">2026-12-07 09:15</div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复：选「几级禁言」会把「礼物关」冲成「礼物开」</b>。禁言等级属于「弹幕互动策略」，礼物是独立开关——此前点了 3 级禁言+词包，会把智能识别出的「礼物：关」重置成「开」。现在选禁言等级<b>只改弹幕策略、不动礼物开关</b>，礼物开/关完全按识别结果或你单独选的「关闭礼物」来，两者互不干扰。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item">
+        <div class="cl-date">2026-12-06 10:05</div>
         <div class="cl-body">
             <ul>
                 <li><b>修复：值班表明明更新了，网页却读不出当班人</b>。值班速览上午会补抓出当天班次（如早上只有 00-09，09:47 补出 09-12 之后），但网页 localStorage 缓存<b>只认日期、不认时效</b>，早上的残缺表被当成「当天有效」用一整天，过 09:00 就显示「当前时段未排班」。现在缓存<b>超过 30 分钟自动失效重拉</b>，页面常开时每 10 分钟也会静默刷新一次，跨时段自动跟上最新班次。</li>
