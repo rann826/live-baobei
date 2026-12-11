@@ -428,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-11 23:10（新增：专项策略可编辑；修复跨日时段只识别一天 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-11 23:30（修复：荧光标注点击后立即显示，无需等云端 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -5288,7 +5288,16 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-11 23:10<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-11 23:30<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>荧光标注不再等待云端</b>：划选后点击「标注」或点荧光取消，界面立即更新；后台同步成功再确认。同步失败会自动撤回，避免误以为已共享。</li>
+                <li><b>防止连点覆盖</b>：同一张卡片正在同步时，再次标注会提示稍等，不会把前一次操作覆盖掉。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item hot">
+        <div class="cl-date">2026-12-11 23:10</div>
         <div class="cl-body">
             <ul>
                 <li><b>专项策略支持编辑</b>：上传者凭本机删除码、管理员登录后可修改标题、正文、名字和表格链接；正文修改时保留并能平移原有荧光标注。卡片显示编辑时间。</li>
@@ -5648,7 +5657,15 @@
             .then(function (r) { return r.json(); })
             .then(function (d) {
                 if (!d || !d.ok) throw new Error((d && d.error) || '云端返回异常');
-                state.items = d.items || [];
+                state.items = (d.items || []).map(function (x) {
+                    if (!hlPending[String(x.id)]) return x;
+                    var local = findItem(x.id);
+                    if (!local) return x;
+                    var n = JSON.parse(JSON.stringify(x));
+                    if (local.highlights) n.highlights = JSON.parse(JSON.stringify(local.highlights));
+                    else delete n.highlights;
+                    return n;
+                });
                 writeJSON(CACHE_KEY, state.items);
                 render();
                 if (!state.items.length) setMsg('', '');
@@ -5769,6 +5786,7 @@
     };
 
     // 文字荧光标注：把当前划选的文字存成区间 [{start,end}]（所有人共享）
+    var hlPending = {};
     function postHl(id, ranges, okMsg) {
         var ep = endpoint();
         if (!ep) {
@@ -5784,7 +5802,22 @@
             setMsg(okMsg, 'ok');
             return;
         }
-        setMsg('保存标注中…', '');
+        var key = String(id);
+        if (hlPending[key]) { setMsg('上一处荧光正在同步，请稍等再标', 'err'); return; }
+        var before = findItem(id);
+        if (!before) return;
+        var snapshot = JSON.parse(JSON.stringify(before.highlights || []));
+        var optimistic = state.items.map(function (x) {
+            if (String(x.id) !== key) return x;
+            var n = JSON.parse(JSON.stringify(x));
+            if (ranges && ranges.length) n.highlights = JSON.parse(JSON.stringify(ranges));
+            else delete n.highlights;
+            return n;
+        });
+        state.items = optimistic;
+        render();
+        setMsg('荧光已显示，正在同步给所有人…', '');
+        hlPending[key] = true;
         withTimeout(fetch(ep, {
             method: 'POST',
             headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
@@ -5794,6 +5827,7 @@
             .then(function (d) {
                 if (!d || !d.ok) throw new Error((d && d.error) || '标注失败');
                 state.items = d.items || [];
+                writeJSON(CACHE_KEY, state.items);
                 render();
                 setMsg(okMsg, 'ok');
             })
@@ -5802,8 +5836,16 @@
                 if (m.indexOf('未知操作') > -1) {
                     m = '云端函数还是旧版，不认识文字标注 —— 请先更新腾讯云函数代码包';
                 }
-                setMsg('标注失败：' + m, 'err');
-            });
+                state.items = state.items.map(function (x) {
+                    if (String(x.id) !== key) return x;
+                    var n = JSON.parse(JSON.stringify(x));
+                    if (snapshot.length) n.highlights = snapshot; else delete n.highlights;
+                    return n;
+                });
+                render();
+                setMsg('同步失败，已撤回刚才的荧光：' + m, 'err');
+            })
+            .then(function () { delete hlPending[key]; });
     }
 
     // 划选文字 → 加荧光
