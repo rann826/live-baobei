@@ -110,6 +110,13 @@
         .board-item-body { font-size: .8rem; line-height: 1.8; color: #334155; margin-top: 5px; word-break: break-word;
             white-space: pre-wrap; }
         .board-item-meta { font-size: .68rem; color: var(--text-secondary); margin-top: 7px; }
+        .board-fallback-tag { margin-top: 7px; padding: 5px 8px; border: 1px solid #fed7aa; border-radius: 7px;
+            background: #fff7ed; color: #9a3412; font-size: .7rem; line-height: 1.6; }
+        .board-fallback-tag b { color: #c2410c; }
+        .time-fallback-hint { margin-bottom: 10px; padding: 9px 11px; border: 1px solid #fdba74; border-radius: 9px;
+            background: #fff7ed; color: #9a3412; font-size: .78rem; line-height: 1.7; }
+        .time-fallback-hint b { color: #c2410c; }
+        .time-fallback-hint .tf-sub { color: #b45309; font-size: .72rem; margin-top: 2px; }
         .board-empty { font-size: .8rem; color: var(--text-secondary); text-align: center; padding: 26px 10px; }
         .board-tools { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; gap: 8px; flex-wrap: wrap; }
         .board-refresh { font-family: inherit; font-size: .72rem; color: #475569; background: #f1f5f9; border: 1px solid #e2e8f0;
@@ -421,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-07 09:32（加固：值班表反复读不出当班人，三层提速+绕CDN · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-11 22:40（新增：专项策略按时间段自动兜底禁言等级，互动上方常驻提醒 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -504,6 +511,7 @@
     <div class="card card-accent-violet">
         <div class="card-header"><h2><span class="step">2</span><span>📝</span> 信息确认与互动策略</h2><span class="subtitle">解析结果 · 可手动修改</span></div>
         <div class="form-group">
+            <div class="time-fallback-hint" id="timeFallbackHint" hidden></div>
             <label>互动开关 / 管控策略（非必选）</label>
             <div class="policy-select" id="policySelect">
                 <button class="policy-btn" id="policyBtn" type="button">
@@ -2386,6 +2394,7 @@
     const policyBtn = document.getElementById('policyBtn');
     const policyMenu = document.getElementById('policyMenu');
     const policyLabel = document.getElementById('policyLabel');
+    const timeFallbackHint = document.getElementById('timeFallbackHint');
     const policyOptions = policyMenu.querySelectorAll('.policy-option');
     const proxyStatusEl = document.getElementById('proxyStatus');
     const linkHelpPanel = document.getElementById('linkHelpPanel');
@@ -2470,7 +2479,16 @@
     let currentAccount = '央视新闻';
     let coverImageData = null;
     let isZeroMode = false;
-    let interactPolicy = '';   // UI 选择：'' | 策略 | '关闭互动' | '关闭礼物' | 'custom'（智能识别给出的自定义组合）
+    let interactPolicy = '';   // 实际生效的 UI 值：'' | 策略 | '关闭互动' | '关闭礼物' | 'custom'
+    // 用户/智能识别给出的原始状态；时间维度兜底只在其上叠加，不覆盖源状态，避免退出时段后无法恢复
+    let interactSourcePolicy = '';
+    let interactSourceState = { danmuOff: false, giftOff: false, policy: '' };
+    let interactManuallySet = false;
+    // 专项策略看板里的「时间维度基础兜底」规则；命中当前时间时自动把开互动直播提升到最低管控等级
+    let boardItems = [];
+    let fallbackRules = [];
+    let activeFallbackRules = [];
+    let activeFallbackRule = null;
     // 实际生效的互动开关：智能识别可直接给出「弹幕关 + 礼物开」这种非预设组合，所以开关状态独立存放
     let interactState = { danmuOff: false, giftOff: false, policy: '' };
     // 本次智能识别是否明确写了「礼物/飘屏：开」——纯净模式没有礼物功能，命中要在输出区醒目提醒
@@ -2739,6 +2757,163 @@
         if (v && v !== 'custom') return { danmuOff: cur.danmuOff, giftOff: cur.giftOff, policy: v };
         return { danmuOff: false, giftOff: false, policy: '' };
     }
+
+    // ---- 专项策略的时间维度基础兜底（2026-12-11）----
+    // 只从「带日期/时段 + 兜底语义」的条款提取，不把主体直播的高等级专项保障误当成全员兜底。
+    function policyLevelOf(policy) {
+        if (policy === '先审后发') return 2;   // 比 1 级严，低于 3 级
+        const m = String(policy || '').match(/(\d{1,2})\s*级/);
+        return m ? Number(m[1]) : 0;
+    }
+    function pad2Num(n) { return (n < 10 ? '0' : '') + n; }
+    function formatFallbackTime(rule) {
+        const s = rule.start, e = rule.end;
+        const sameDay = s.getFullYear() === e.getFullYear() && s.getMonth() === e.getMonth() && s.getDate() === e.getDate();
+        const nextMidnight = new Date(s.getTime());
+        nextMidnight.setDate(s.getDate() + 1);
+        nextMidnight.setHours(0, 0, 0, 0);
+        const endsAtNextMidnight = e.getTime() === nextMidnight.getTime();
+        const left = (s.getMonth() + 1) + '月' + s.getDate() + '日 ' + pad2Num(s.getHours()) + ':' + pad2Num(s.getMinutes());
+        if (sameDay || endsAtNextMidnight) {
+            const endText = endsAtNextMidnight
+                ? '24:00'
+                : pad2Num(e.getHours()) + ':' + pad2Num(e.getMinutes());
+            return left + '-' + endText;
+        }
+        return left + '-' + (e.getMonth() + 1) + '月' + e.getDate() + '日 ' + pad2Num(e.getHours()) + ':' + pad2Num(e.getMinutes());
+    }
+    function extractTimeFallbackRules(item, now) {
+        const body = String(item && item.body || '');
+        const title = String(item && item.title || '');
+        const baseNow = now ? new Date(now.getTime()) : new Date();
+        const clauses = body.split(/[。；;\n]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+        const out = [];
+        clauses.forEach(function (clause) {
+            // 必须是「基础打底 / 默认兜底」语义；普通的高等级专项条款不参与
+            if (!/(兜底|默认.{0,10}(?:配置|禁言|互动)|所有开(?:互动)?直播|所有开播媒体|最低.{0,8}禁言)/.test(clause)) return;
+            let policy = '', level = 0;
+            const pm = clause.match(/(\d{1,2})\s*级(?:等级)?\s*禁言\s*[+＋]\s*(?:涉日专项)?(?:敏感词包|词包)/);
+            if (pm) {
+                level = Number(pm[1]);
+                policy = level + '级禁言+词包';
+            } else if (/先审后发/.test(clause)) {
+                policy = '先审后发'; level = 2;
+            }
+            if (!policy) return;
+
+            // 日期：支持「2026年12月13日」「12月13日」「12.13」；结束日支持「至15日」
+            const dm = clause.match(/(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*[月.]\s*(\d{1,2})\s*[日号]?/);
+            if (!dm) return;
+            const year = dm[1] ? Number(dm[1]) : baseNow.getFullYear();
+            const month = Number(dm[2]);
+            const day = Number(dm[3]);
+            if (month < 1 || month > 12 || day < 1 || day > 31) return;
+            let endDay = day;
+            const afterDate = clause.slice(dm.index + dm[0].length);
+            const dr = afterDate.match(/^\s*(?:至|到|—|~|-)\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]/);
+            if (dr) endDay = Number(dr[2]);
+
+            // 时段：支持「0-24点」「00:00-24:00」「9时至18时」；只写当天/全天则按全天处理
+            let sh = 0, sm = 0, eh = 24, em = 0;
+            const tm = clause.match(/(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?\s*(?:[-—~至到])\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?/);
+            if (tm) {
+                sh = Number(tm[1]); sm = Number(tm[2] || 0);
+                eh = Number(tm[3]); em = Number(tm[4] || 0);
+            }
+            if (sh > 23 || sm > 59 || eh > 24 || em > 59 || (eh === 24 && em !== 0)) return;
+            const start = new Date(year, month - 1, day, sh, sm, 0, 0);
+            const end = new Date(year, month - 1, endDay, eh === 24 ? 0 : eh, em, 0, 0);
+            if (eh === 24) end.setDate(end.getDate() + 1);
+            if (!(start.getTime() < end.getTime())) return;
+
+            // 事件名优先从「XX当天 / XX期间」提取，否则用看板标题
+            let event = '';
+            const ematch = clause.match(/([\u4e00-\u9fa5A-Za-z0-9·]{2,24}?)(?:当天|当日|期间)/);
+            if (ematch) event = ematch[1]
+                .replace(/^(?:19|20)\d{2}年?(?:\d{1,2}月)?\d{1,2}日?/, '')
+                .replace(/^\d{1,2}[月.]\d{1,2}日?/, '')
+                .replace(/^[0-9、.\s]+/, '');
+            if (!event) event = title.replace(/[【】]/g, '').replace(/(?:19|20)\d{2}年/, '').trim().slice(0, 30);
+            if (!event) event = '专项保障';
+            const rule = {
+                event: event,
+                policy: policy,
+                level: level,
+                start: start,
+                end: end,
+                startTs: start.getTime(),
+                endTs: end.getTime(),
+                timeText: '',
+                clause: clause,
+                title: title
+            };
+            rule.timeText = formatFallbackTime(rule);
+            if (!out.some(function (r) { return r.startTs === rule.startTs && r.endTs === rule.endTs && r.policy === rule.policy; })) out.push(rule);
+        });
+        return out.sort(function (a, b) { return a.startTs - b.startTs || b.level - a.level; });
+    }
+    function collectFallbackRules(items, now) {
+        const list = Array.isArray(items) ? items : [];
+        const out = [];
+        list.forEach(function (it) {
+            extractTimeFallbackRules(it, now).forEach(function (r) { out.push(r); });
+        });
+        return out.sort(function (a, b) { return a.startTs - b.startTs || b.level - a.level; });
+    }
+    function effectivePolicyValue(st) {
+        if (st.danmuOff && st.giftOff) return '关闭互动';
+        if (st.policy && !st.danmuOff) return st.policy;
+        if (!st.danmuOff && st.giftOff) return '关闭礼物';
+        if (!st.danmuOff && !st.giftOff) return '';
+        return 'custom';
+    }
+    function isFallbackApplied() {
+        return !!(activeFallbackRule && !interactSourceState.danmuOff &&
+            policyLevelOf(interactSourceState.policy) < activeFallbackRule.level);
+    }
+    function renderTimeFallbackHint() {
+        if (!timeFallbackHint) return;
+        if (!activeFallbackRule) {
+            timeFallbackHint.hidden = true;
+            timeFallbackHint.textContent = '';
+            return;
+        }
+        const r = activeFallbackRule;
+        let sub = '';
+        if (interactSourceState.danmuOff) sub = '当前已关闭互动，保持关闭；关闭策略优先于兜底。';
+        else if (isFallbackApplied()) sub = interactManuallySet
+            ? '你手动选择的策略低于时段兜底要求，已自动提升；可手动选择更高等级。'
+            : '当前未手动选择互动管控，已自动按此时段兜底输出。';
+        else sub = '当前互动策略已满足兜底要求，按现有选择执行。';
+        timeFallbackHint.hidden = false;
+        timeFallbackHint.innerHTML = '<b>⏰ ' + escapeHtml(r.event) + '</b> · ' + escapeHtml(r.timeText) +
+            ' · 兜底<b>' + escapeHtml(r.policy) + '</b><div class="tf-sub">' + escapeHtml(sub) + '</div>';
+    }
+    function recomputeInteract(shouldGenerate) {
+        const nowTs = Date.now();
+        activeFallbackRules = fallbackRules.filter(function (r) { return r.startTs <= nowTs && nowTs < r.endTs; });
+        activeFallbackRule = null;
+        activeFallbackRules.forEach(function (r) {
+            if (!activeFallbackRule || r.level > activeFallbackRule.level) activeFallbackRule = r;
+        });
+        let next = { danmuOff: interactSourceState.danmuOff, giftOff: interactSourceState.giftOff, policy: interactSourceState.policy };
+        if (activeFallbackRule && !next.danmuOff && policyLevelOf(next.policy) < activeFallbackRule.level) {
+            next = { danmuOff: false, giftOff: next.giftOff, policy: activeFallbackRule.policy };
+        }
+        const changed = next.danmuOff !== interactState.danmuOff || next.giftOff !== interactState.giftOff || next.policy !== interactState.policy;
+        interactState = next;
+        interactPolicy = effectivePolicyValue(next);
+        renderTimeFallbackHint();
+        refreshPolicyUI();
+        if (changed && shouldGenerate !== false && typeof generateOutput === 'function') generateOutput();
+    }
+    window.__extractTimeFallbackRules = function (item, now) { return extractTimeFallbackRules(item, now); };
+    window.__updateBoardFallbackRules = function (items) {
+        boardItems = Array.isArray(items) ? items : [];
+        fallbackRules = collectFallbackRules(boardItems, new Date());
+        recomputeInteract(true);
+    };
+
     // 当前账号是否按纯净模式报备（三家央媒恒纯净；其他账号只认实测/人工指定结果）
     function currentPureMode() {
         if (isPureAccount(currentAccount)) return true;
@@ -2779,33 +2954,30 @@
             ? '纯净模式不使用礼物开关（输出：弹幕互动开 / 飘屏开）'
             : '仅关礼物 / 飘屏（弹幕互动开）';
         else if (interactPolicy === 'custom') policyLabel.textContent = '智能识别：' + interactSummaryText();
-        else if (interactPolicy) policyLabel.textContent = interactPolicy;
+        else if (interactPolicy) policyLabel.textContent = interactPolicy + (isFallbackApplied() ? '（时段兜底）' : '');
         else policyLabel.textContent = '不选择（输出「弹幕互动：开 / 飘屏：开」）';
         policyBtn.classList.toggle('is-close', closed && interactPolicy !== '关闭礼物');
     }
-    function setInteractPolicy(value, silent) {
-        const prev = interactState;   // 保留切换前开关，供禁言等级这类「只改策略」的选项沿用
-        interactPolicy = value || '';
-        interactState = interactStateFromPolicy(interactPolicy, prev);
-        refreshPolicyUI();
-        generateOutput();
+    function setInteractPolicy(value, silent, manual) {
+        const prev = interactSourceState;   // 始终基于用户/识别源状态推导，不能基于已被兜底叠加的生效状态
+        interactManuallySet = manual !== false;
+        interactSourcePolicy = value || '';
+        interactSourceState = interactStateFromPolicy(interactSourcePolicy, prev);
+        recomputeInteract(true);
         if (!silent) {
             showToast(interactPolicy ? ('互动策略：' + policyLabel.textContent) : '已恢复默认（弹幕互动开 / 飘屏开）');
         }
     }
-    // 智能识别结果直接落到开关上（支持「弹幕关 + 礼物开」这种非预设组合）
+    // 智能识别结果直接落到开关上（支持「弹幕关 + 礼物开」这种非预设组合）；识别不算人工选择
     function applyParsedInteract(it) {
         if (!it) return;
         const danmuOff = it.danmu === 'off';
         const giftOff = it.gift === 'off';
         const policy = it.policy || '';
-        interactState = { danmuOff: danmuOff, giftOff: giftOff, policy: policy };
-        if (danmuOff && giftOff) interactPolicy = '关闭互动';
-        else if (!danmuOff && giftOff) interactPolicy = '关闭礼物';
-        else if (policy && !danmuOff) interactPolicy = policy;
-        else if (!danmuOff && !giftOff) interactPolicy = '';
-        else interactPolicy = 'custom';   // 弹幕关、礼物开
-        refreshPolicyUI();
+        interactManuallySet = false;
+        interactSourceState = { danmuOff: danmuOff, giftOff: giftOff, policy: policy };
+        interactSourcePolicy = effectivePolicyValue(interactSourceState);
+        recomputeInteract(false);   // 外层解析流程会统一 generateOutput
     }
     policyBtn.addEventListener('click', e => {
         e.stopPropagation();
@@ -2819,6 +2991,8 @@
         });
     });
     document.addEventListener('click', () => policySelect.classList.remove('open'));
+    // 每分钟复核一次时段兜底：跨入 / 跨出保障时段时，提示与输出自动切换
+    setInterval(function () { recomputeInteract(true); }, 60000);
     // ================= 封面图：上传 / 粘贴 / 拖拽 =================
     coverUploadArea.addEventListener('dblclick', function(e) {
         if (e.target === removeCoverBtn || removeCoverBtn.contains(e.target)) return;
@@ -4400,7 +4574,7 @@
         inputTime.value=''; inputTitle.value=''; inputBody.value=''; inputPush.value=''; inputRtmp.value='';
         pasteInput.value=''; linkInput.value=''; coverImageData=null; coverPreviewImg.src=''; coverEmptyState.style.display='flex'; coverPreviewState.style.display='none'; coverUploadArea.classList.remove('has-image'); coverFileInput.value='';
         isZeroMode=false; zeroToggleBtn.classList.remove('active'); zeroToggleBtn.querySelector('.indicator').textContent='';
-        setInteractPolicy('', true); policySelect.classList.remove('open');
+        setInteractPolicy('', true, false); policySelect.classList.remove('open');
         outputEmpty.style.display='flex'; outputContent.style.display='none'; generatedPart1=generatedPart2=generatedFull='';
         parseSummary.style.display='none';
         hidePushBanner(); hideMiniReminder(); hideLinkHelp();
@@ -4533,7 +4707,7 @@
     function init() {
         selectAccount('央视新闻');
         isZeroMode = false; zeroToggleBtn.classList.remove('active'); zeroToggleBtn.querySelector('.indicator').textContent = '';
-        setInteractPolicy('', true); policySelect.classList.remove('open');
+        setInteractPolicy('', true, false); policySelect.classList.remove('open');
         inputTime.value=''; inputTitle.value=''; inputBody.value=''; inputPush.value=''; inputRtmp.value='';
         pasteInput.value=''; coverImageData=null; coverPreviewImg.src=''; coverEmptyState.style.display='flex'; coverPreviewState.style.display='none'; coverUploadArea.classList.remove('has-image');
         outputEmpty.style.display='flex'; outputContent.style.display='none'; generatedPart1=generatedPart2=generatedFull='';
@@ -4546,8 +4720,14 @@
         parseAndFill: smartParseAndFill,
         smartParse: smartParse,
         toggleZero: () => zeroToggleBtn.click(),
-        setInteractPolicy: (v) => setInteractPolicy(v, true),
-        getState: () => ({ currentAccount, isZeroMode, interactPolicy, interactState, parsedGiftOn, parsedScCart,
+        setInteractPolicy: (v) => setInteractPolicy(v, true, true),
+        extractTimeFallbackRules: (item, now) => extractTimeFallbackRules(item, now),
+        updateBoardFallbackRules: (items) => window.__updateBoardFallbackRules(items),
+        getState: () => ({ currentAccount, isZeroMode, interactPolicy, interactState,
+                           interactSourcePolicy, interactSourceState, interactManuallySet,
+                           activeFallbackRules, activeFallbackRule,
+                           timeFallbackHint: timeFallbackHint ? timeFallbackHint.textContent : '',
+                           parsedGiftOn, parsedScCart,
                            pureGiftWarnVisible: (function () {
                                const el = document.getElementById('pureGiftWarn');
                                return !!(el && el.classList.contains('show'));
@@ -5098,7 +5278,15 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-07 09:32<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-11 22:40<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>新增：专项策略的「时间维度基础兜底」</b>。大家上传的策略若包含「某日某时段 + 所有开互动直播默认/兜底 N 级禁言+词包」，系统会自动提取并在看板卡片上显示「已提取时间兜底」。当前时间命中时段后，<b>互动策略上方常驻提示事件、时段和兜底要求</b>；未手动选择或手动选择低于兜底的策略时，自动按最低要求输出（如 12 月 13 日国家公祭日全天兜底 1 级禁言+词包）。手动选更高等级、先审后发或关闭互动时保持原策略，礼物开关独立不受影响。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item">
+        <div class="cl-date">2026-12-07 09:32</div>
         <div class="cl-body">
             <ul>
                 <li><b>加固：值班表反复读不出当班人（早上补抓窗口）</b>。根因是早上速览先只抓到夜班（00-09），全天班次 09:00 后才补出，而同步每 3 小时一次、网页又缓存了 CDN 旧版——三重时序叠加。现已三层加固：① 自动同步从每 3 小时加密到 <b>每小时一次</b>（早班窗口 09:00/09:30 更密）；② 同步脚本检测到「表还没覆盖当前时段」时<b>每 60 秒重读补抓、最多 5 轮</b>，单次就能追上；③ 网页拉值班表<b>带随机参数绕开 CDN 缓存</b>，且发现表残缺时<b>自动加快刷新到 2 分钟</b>并给出「还没补抓全」提示，不再干等。</li>
@@ -5256,6 +5444,7 @@
 (function () {
     var CLOUD = (window.CLOUD_API_BASE || '').replace(/\/+$/, '');
     var LOCAL_KEY = 'boardLocalItems';
+    var CACHE_KEY = 'boardSharedCache_v1';   // 共享看板最近一次成功拉取的内容，启动先用它兜底
     var CODES_KEY = 'boardDelCodes';
     var ADMIN_KEY = 'boardAdminToken';   // 管理员令牌（口令校验通过后云端签发的，30 天有效）
     var state = { items: [], loading: false };
@@ -5318,6 +5507,7 @@
                p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
     }
     function setMsg(text, cls) {
+        if (typeof document === 'undefined' || !document) return;
         var el = document.getElementById('boardMsg');
         if (!el) return;
         el.textContent = text || '';
@@ -5377,6 +5567,9 @@
                         : '';
                     var hlBtn = ' <button class="board-mark" type="button" onclick="boardHl(\'' + esc(it.id) + '\')" title="先在正文里划选要标注的文字，再点这里加荧光黄；点已有荧光处可取消">🖍 标注</button>';
                     var body = renderBody(it);
+                    var rules = window.__extractTimeFallbackRules ? window.__extractTimeFallbackRules(it, new Date()) : [];
+                    var fbTag = rules.length ? '<div class="board-fallback-tag">⏰ <b>已提取时间兜底</b>：' +
+                        rules.map(function (r) { return esc(r.timeText) + ' · ' + esc(r.policy); }).join('；') + '</div>' : '';
                     var doc = '';
                     if (it.docUrl && /^https?:\/\//i.test(it.docUrl)) {
                         doc = '<a class="board-doc" href="' + esc(it.docUrl) + '" target="_blank" rel="noopener noreferrer"' +
@@ -5385,7 +5578,7 @@
                     return '<div class="board-item">' +
                         '<div class="board-item-head"><span class="board-item-title">' + esc(it.title) + '</span>' + hlBtn + del + '</div>' +
                         '<div class="board-item-body" data-id="' + esc(it.id) + '">' + body + '</div>' +
-                        (doc ? doc : '') +
+                        fbTag + (doc ? doc : '') +
                         '<div class="board-item-meta">' + (it.author ? esc(it.author) + ' · ' : '') + esc(it.createdAt || '') + '</div>' +
                         '</div>';
                 }).join('');
@@ -5399,6 +5592,8 @@
                 : '✅ 已共享：所有人的上传都会出现在这里';
             mode.className = 'board-msg' + (localMode() ? ' err' : '');
         }
+        // 看板内容变化后立即重算时间维度兜底（不依赖用户打开看板）
+        if (window.__updateBoardFallbackRules) window.__updateBoardFallbackRules(list);
     }
 
     window.boardLoad = function (force) {
@@ -5408,18 +5603,23 @@
         state.loading = true;
         var stat = document.getElementById('boardStat');
         if (stat && force) stat.textContent = '刷新中…';
-        withTimeout(fetch(ep + '&t=' + Date.now(), { cache: 'no-store' }), 9000)
+        var request;
+        try { request = fetch(ep + '&t=' + Date.now(), { cache: 'no-store' }); }
+        catch (e) { request = Promise.reject(e); }
+        withTimeout(request, 9000)
             .then(function (r) { return r.json(); })
             .then(function (d) {
                 if (!d || !d.ok) throw new Error((d && d.error) || '云端返回异常');
                 state.items = d.items || [];
+                writeJSON(CACHE_KEY, state.items);
                 render();
                 if (!state.items.length) setMsg('', '');
             })
             .catch(function (e) {
                 if (stat) stat.textContent = '连不上云端';
                 setMsg('看板连不上云端（' + (e.message || '网络错误') + '）。可先在本机暂存，云恢复正常后再上传。', 'err');
-                state.items = readJSON(LOCAL_KEY, []);
+                var cached = readJSON(CACHE_KEY, []);
+                state.items = cached.length ? cached : readJSON(LOCAL_KEY, []);
                 render();
             })
             .then(function () { state.loading = false; });
@@ -5671,6 +5871,15 @@
     document.addEventListener('keydown', function (e) {
         if (e.key === 'Escape') window.hideBoard();
     });
+
+    // 页面打开即后台加载共享策略：时间兜底不能等用户点开看板才生效。
+    // 先用最近一次成功缓存顶上，再拉云端最新；每 30 分钟静默刷新一次。
+    if (!localMode()) {
+        var bootCache = readJSON(CACHE_KEY, []);
+        if (bootCache.length) { state.items = bootCache; render(); }
+    }
+    window.boardLoad(true);
+    setInterval(function () { window.boardLoad(true); }, 30 * 60 * 1000);
 })();
 </script>
 </body>
