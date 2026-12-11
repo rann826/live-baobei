@@ -428,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-11 22:40（新增：专项策略按时间段自动兜底禁言等级，互动上方常驻提醒 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-11 23:10（新增：专项策略可编辑；修复跨日时段只识别一天 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -2774,13 +2774,14 @@
         nextMidnight.setHours(0, 0, 0, 0);
         const endsAtNextMidnight = e.getTime() === nextMidnight.getTime();
         const left = (s.getMonth() + 1) + '月' + s.getDate() + '日 ' + pad2Num(s.getHours()) + ':' + pad2Num(s.getMinutes());
-        if (sameDay || endsAtNextMidnight) {
-            const endText = endsAtNextMidnight
-                ? '24:00'
-                : pad2Num(e.getHours()) + ':' + pad2Num(e.getMinutes());
-            return left + '-' + endText;
-        }
-        return left + '-' + (e.getMonth() + 1) + '月' + e.getDate() + '日 ' + pad2Num(e.getHours()) + ':' + pad2Num(e.getMinutes());
+        const endAtMidnight = e.getHours() === 0 && e.getMinutes() === 0;
+        const endDate = new Date(e.getTime());
+        if (endAtMidnight) endDate.setDate(endDate.getDate() - 1);
+        const right = (endDate.getMonth() + 1) + '月' + endDate.getDate() + '日 ' +
+            (endAtMidnight ? '24:00' : pad2Num(e.getHours()) + ':' + pad2Num(e.getMinutes()));
+        if (sameDay) return left + '-' + (endAtMidnight ? '24:00' : pad2Num(e.getHours()) + ':' + pad2Num(e.getMinutes()));
+        if (endsAtNextMidnight) return left + '-24:00';
+        return left + '-' + right;
     }
     function extractTimeFallbackRules(item, now) {
         const body = String(item && item.body || '');
@@ -2792,7 +2793,7 @@
             // 必须是「基础打底 / 默认兜底」语义；普通的高等级专项条款不参与
             if (!/(兜底|默认.{0,10}(?:配置|禁言|互动)|所有开(?:互动)?直播|所有开播媒体|最低.{0,8}禁言)/.test(clause)) return;
             let policy = '', level = 0;
-            const pm = clause.match(/(\d{1,2})\s*级(?:等级)?\s*禁言\s*[+＋]\s*(?:涉日专项)?(?:敏感词包|词包)/);
+            const pm = clause.match(/(\d{1,2})\s*级(?:等级)?\s*禁言\s*[+＋]\s*(?:(?:涉日)?专项)?(?:敏感词包|词包)/);
             if (pm) {
                 level = Number(pm[1]);
                 policy = level + '级禁言+词包';
@@ -2801,28 +2802,37 @@
             }
             if (!policy) return;
 
-            // 日期：支持「2026年12月13日」「12月13日」「12.13」；结束日支持「至15日」
-            const dm = clause.match(/(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*[月.]\s*(\d{1,2})\s*[日号]?/);
+            // 完整日期时段优先：「12月14日00:00至12月16日24:00」不能只取起始日。
+            const range = clause.match(/(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*[月.]\s*(\d{1,2})\s*[日号]\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?\s*(?:至|到|—|~|-)\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?/);
+            const dm = range || clause.match(/(?:((?:19|20)\d{2})\s*年\s*)?(\d{1,2})\s*[月.]\s*(\d{1,2})\s*[日号]?/);
             if (!dm) return;
             const year = dm[1] ? Number(dm[1]) : baseNow.getFullYear();
             const month = Number(dm[2]);
             const day = Number(dm[3]);
             if (month < 1 || month > 12 || day < 1 || day > 31) return;
-            let endDay = day;
-            const afterDate = clause.slice(dm.index + dm[0].length);
-            const dr = afterDate.match(/^\s*(?:至|到|—|~|-)\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]/);
-            if (dr) endDay = Number(dr[2]);
+            let endYear = year, endMonth = month, endDay = day;
 
             // 时段：支持「0-24点」「00:00-24:00」「9时至18时」；只写当天/全天则按全天处理
             let sh = 0, sm = 0, eh = 24, em = 0;
-            const tm = clause.match(/(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?\s*(?:[-—~至到])\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?/);
-            if (tm) {
-                sh = Number(tm[1]); sm = Number(tm[2] || 0);
-                eh = Number(tm[3]); em = Number(tm[4] || 0);
+            if (range) {
+                endMonth = range[6] ? Number(range[6]) : month;
+                endDay = Number(range[7]);
+                sh = Number(range[4]); sm = Number(range[5] || 0);
+                eh = Number(range[8]); em = Number(range[9] || 0);
+            } else {
+                const afterDate = clause.slice(dm.index + dm[0].length);
+                const dr = afterDate.match(/^\s*(?:至|到|—|~|-)\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]/);
+                if (dr) { endMonth = dr[1] ? Number(dr[1]) : month; endDay = Number(dr[2]); }
+                const tm = clause.match(/(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?\s*(?:[-—~至到])\s*(\d{1,2})(?::(\d{2}))?\s*(?:点|时)?/);
+                if (tm) {
+                    sh = Number(tm[1]); sm = Number(tm[2] || 0);
+                    eh = Number(tm[3]); em = Number(tm[4] || 0);
+                }
             }
+            if (endMonth < 1 || endMonth > 12 || endDay < 1 || endDay > 31) return;
             if (sh > 23 || sm > 59 || eh > 24 || em > 59 || (eh === 24 && em !== 0)) return;
             const start = new Date(year, month - 1, day, sh, sm, 0, 0);
-            const end = new Date(year, month - 1, endDay, eh === 24 ? 0 : eh, em, 0, 0);
+            const end = new Date(endYear, endMonth - 1, endDay, eh === 24 ? 0 : eh, em, 0, 0);
             if (eh === 24) end.setDate(end.getDate() + 1);
             if (!(start.getTime() < end.getTime())) return;
 
@@ -5278,7 +5288,16 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-11 22:40<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-11 23:10<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>专项策略支持编辑</b>：上传者凭本机删除码、管理员登录后可修改标题、正文、名字和表格链接；正文修改时保留并能平移原有荧光标注。卡片显示编辑时间。</li>
+                <li><b>修复跨日时段只识别一天</b>：如「12月14日00:00至12月16日24:00」现在正确识别为三天，12 月 15 日仍命中兜底；同时支持「＋专项敏感词包」写法。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item hot">
+        <div class="cl-date">2026-12-11 22:40</div>
         <div class="cl-body">
             <ul>
                 <li><b>新增：专项策略的「时间维度基础兜底」</b>。大家上传的策略若包含「某日某时段 + 所有开互动直播默认/兜底 N 级禁言+词包」，系统会自动提取并在看板卡片上显示「已提取时间兜底」。当前时间命中时段后，<b>互动策略上方常驻提示事件、时段和兜底要求</b>；未手动选择或手动选择低于兜底的策略时，自动按最低要求输出（如 12 月 13 日国家公祭日全天兜底 1 级禁言+词包）。手动选更高等级、先审后发或关闭互动时保持原策略，礼物开关独立不受影响。</li>
@@ -5395,10 +5414,10 @@
 <div class="board-card" id="boardCard" role="dialog" aria-label="直播专项策略一览">
     <button class="cl-close" type="button" onclick="hideBoard()" title="关闭">✕</button>
     <h3>📌 直播专项策略一览</h3>
-    <div class="board-sub">所有人可上传 · <b>正文里划选文字 → 点「🖍 标注」加荧光</b>（点荧光处可取消）· 上传者凭删除码删自己那条 · 管理员可删任意条 · <span id="boardStat">加载中…</span></div>
+    <div class="board-sub">所有人可上传 · <b>正文里划选文字 → 点「🖍 标注」加荧光</b>（点荧光处可取消）· 上传者可编辑/删自己那条 · 管理员可编辑/删任意条 · <span id="boardStat">加载中…</span></div>
 
-    <details class="board-form-wrap">
-        <summary>➕ 上传策略</summary>
+    <details class="board-form-wrap" id="boardFormWrap">
+        <summary id="boardFormSummary">➕ 上传策略</summary>
         <div class="board-form">
             <input id="boardTitle" maxlength="80" placeholder="专项事件（必填，例：双十一大促直播 / 某发布会直播）">
             <textarea id="boardBody" rows="3" maxlength="4000" placeholder="具体策略（必填，例：互动区弹幕关、礼物关；提前 30 分钟开播预热；标题前缀加【专场】）"></textarea>
@@ -5406,6 +5425,7 @@
             <input id="boardAuthor" maxlength="20" placeholder="你的名字（可选，便于大家找你确认）">
             <div class="board-form-row">
                 <button class="board-submit" id="boardSubmit" type="button" onclick="boardAdd()">提交上传</button>
+                <button class="board-refresh" id="boardEditCancel" type="button" onclick="boardEditCancel()" style="display:none">取消编辑</button>
                 <span class="board-msg" id="boardMsg"></span>
             </div>
         </div>
@@ -5529,6 +5549,20 @@
         });
         return m;
     }
+    function remapHighlights(ranges, oldBody, newBody) {
+        var oldText = String(oldBody || ''), newText = String(newBody || '');
+        var limit = Math.min(oldText.length, newText.length), prefix = 0, suffix = 0;
+        while (prefix < limit && oldText.charAt(prefix) === newText.charAt(prefix)) prefix++;
+        while (suffix < limit - prefix && oldText.charAt(oldText.length - 1 - suffix) === newText.charAt(newText.length - 1 - suffix)) suffix++;
+        var delta = newText.length - oldText.length, out = [];
+        (ranges || []).forEach(function (r) {
+            var s = Number(r && r.start), e = Number(r && r.end);
+            if (!isFinite(s) || !isFinite(e) || s < prefix || (suffix < limit - prefix && e > oldText.length - suffix)) return;
+            s = Math.max(0, s + delta); e = Math.min(newText.length, e + delta);
+            if (e > s) out.push({ start: s, end: e });
+        });
+        return mergeRanges(out, newText.length);
+    }
     function renderBody(it) {
         var raw = String(it.body == null ? '' : it.body);
         var rs = mergeRanges(it.highlights, raw.length);
@@ -5561,7 +5595,11 @@
                 var adm = !!adminToken();
                 var canAll = adm || localMode();   // 管理员可删任意条；本机模式下卡片都在本机
                 box.innerHTML = list.map(function (it) {
-                    var del = (canAll || mine[it.id])
+                    var canEdit = canAll || mine[it.id];
+                    var editBtn = canEdit
+                        ? ' <button class="board-mark" type="button" onclick="boardEdit(\'' + esc(it.id) + '\')" title="编辑这条策略（会保留原有荧光标注）">✏️ 编辑</button>'
+                        : '';
+                    var del = canEdit
                         ? ' <button class="board-del" type="button" onclick="boardAskDel(\'' + esc(it.id) + '\')" title="' +
                           (adm ? '删除这条（管理员权限）' : '删除我上传的这条（凭本机保存的删除码）') + '">删除</button>'
                         : '';
@@ -5576,10 +5614,10 @@
                               ' title="打开这条策略对应的直播表格（腾讯文档）">📄 打开直播表格</a>';
                     }
                     return '<div class="board-item">' +
-                        '<div class="board-item-head"><span class="board-item-title">' + esc(it.title) + '</span>' + hlBtn + del + '</div>' +
+                        '<div class="board-item-head"><span class="board-item-title">' + esc(it.title) + '</span>' + hlBtn + editBtn + del + '</div>' +
                         '<div class="board-item-body" data-id="' + esc(it.id) + '">' + body + '</div>' +
                         fbTag + (doc ? doc : '') +
-                        '<div class="board-item-meta">' + (it.author ? esc(it.author) + ' · ' : '') + esc(it.createdAt || '') + '</div>' +
+                        '<div class="board-item-meta">' + (it.author ? esc(it.author) + ' · ' : '') + esc(it.createdAt || '') + (it.editedAt ? ' · 编辑于 ' + esc(it.editedAt) : '') + '</div>' +
                         '</div>';
                 }).join('');
             }
@@ -5625,6 +5663,38 @@
             .then(function () { state.loading = false; });
     };
 
+    var editingId = '';
+    function resetEditForm() {
+        editingId = '';
+        var summary = document.getElementById('boardFormSummary');
+        var submit = document.getElementById('boardSubmit');
+        var cancel = document.getElementById('boardEditCancel');
+        if (summary) summary.textContent = '➕ 上传策略';
+        if (submit) submit.textContent = '提交上传';
+        if (cancel) cancel.style.display = 'none';
+        ['boardTitle', 'boardBody', 'boardDoc', 'boardAuthor'].forEach(function (id) {
+            var el = document.getElementById(id); if (el) el.value = '';
+        });
+    }
+    window.boardEdit = function (id) {
+        var it = findItem(id);
+        if (!it) return;
+        var adm = !!adminToken(), code = codes()[id] || '';
+        if (!adm && !code) { setMsg('只有上传者本人或管理员可以编辑', 'err'); return; }
+        editingId = String(id);
+        document.getElementById('boardTitle').value = it.title || '';
+        document.getElementById('boardBody').value = it.body || '';
+        document.getElementById('boardDoc').value = it.docUrl || '';
+        document.getElementById('boardAuthor').value = it.author || '';
+        document.getElementById('boardFormSummary').textContent = '✏️ 编辑策略';
+        document.getElementById('boardSubmit').textContent = '保存修改';
+        document.getElementById('boardEditCancel').style.display = '';
+        document.getElementById('boardFormWrap').open = true;
+        setMsg('正在编辑：' + (it.title || ''), '');
+        document.getElementById('boardTitle').focus();
+    };
+    window.boardEditCancel = function () { resetEditForm(); setMsg('已取消编辑', ''); };
+
     window.boardAdd = function () {
         var titleEl = document.getElementById('boardTitle');
         var bodyEl = document.getElementById('boardBody');
@@ -5642,42 +5712,59 @@
         }
 
         var ep = endpoint();
+        var isEdit = !!editingId;
         if (!ep) {
-            // 本机模式：只存浏览器
             var arr = readJSON(LOCAL_KEY, []);
-            var it = { id: 'L' + Date.now(), title: title, body: body, author: author, createdAt: nowStr() };
-            if (docUrl) it.docUrl = docUrl;
-            arr.unshift(it);
+            if (isEdit) {
+                var found = false;
+                arr = arr.map(function (x) {
+                    if (String(x.id) !== editingId) return x;
+                    found = true;
+                    var n = JSON.parse(JSON.stringify(x));
+                    n.title = title; n.author = author; n.editedAt = nowStr();
+                    var remapped = remapHighlights(n.highlights, n.body, body);
+                    n.body = body;
+                    if (remapped.length) n.highlights = remapped; else delete n.highlights;
+                    if (docUrl) n.docUrl = docUrl; else delete n.docUrl;
+                    return n;
+                });
+                if (!found) { setMsg('这条内容已经不在了', 'err'); return; }
+            } else {
+                var it = { id: 'L' + Date.now(), title: title, body: body, author: author, createdAt: nowStr() };
+                if (docUrl) it.docUrl = docUrl;
+                arr.unshift(it);
+                var c = codes(); c[it.id] = 'local'; writeJSON(CODES_KEY, c);
+            }
             writeJSON(LOCAL_KEY, arr);
-            var c = codes(); c[it.id] = 'local'; writeJSON(CODES_KEY, c);
-            state.items = arr; render();
-            titleEl.value = ''; bodyEl.value = '';
-            if (docEl) docEl.value = '';
-            setMsg('已存到本机（未共享给同事）', 'ok');
+            state.items = arr; render(); resetEditForm();
+            setMsg(isEdit ? '修改已保存（未共享给同事）' : '已存到本机（未共享给同事）', 'ok');
             return;
         }
 
+        var payload = { action: isEdit ? 'edit' : 'add', title: title, body: body, author: author, docUrl: docUrl };
+        if (isEdit) {
+            payload.id = editingId;
+            payload.code = codes()[editingId] || '';
+            payload.adminToken = adminToken() || '';
+        }
         btn.disabled = true;
-        setMsg('上传中…', '');
+        setMsg(isEdit ? '保存中…' : '上传中…', '');
         withTimeout(fetch(ep, {
             method: 'POST',
-            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },   // 用 text/plain 避免跨域预检
-            body: JSON.stringify({ action: 'add', title: title, body: body, author: author, docUrl: docUrl })
+            headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+            body: JSON.stringify(payload)
         }), 12000)
             .then(function (r) { return r.json(); })
             .then(function (d) {
-                if (!d || !d.ok) throw new Error((d && d.error) || '上传失败');
+                if (!d || !d.ok) throw new Error((d && d.error) || '保存失败');
                 if (d.item && d.item.delCode) {
                     var c2 = codes(); c2[d.item.id] = d.item.delCode; writeJSON(CODES_KEY, c2);
                 }
                 state.items = d.items || [];
-                render();
-                titleEl.value = ''; bodyEl.value = '';
-                if (docEl) docEl.value = '';
-                authorEl.value = '';
-                setMsg('上传成功，所有人都能看到了', 'ok');
+                render(); resetEditForm();
+                setMsg(isEdit ? '修改成功，所有人都能看到了' : '上传成功，所有人都能看到了', 'ok');
             })
-            .catch(function (e) { setMsg('上传失败：' + (e.message || '网络错误'), 'err'); })
+            .catch(function (e) { setMsg((isEdit ? '保存失败：' : '上传失败：') + (e.message || '网络错误'), 'err'); })
             .then(function () { btn.disabled = false; });
     };
 
