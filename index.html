@@ -428,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-11 23:30（修复：荧光标注点击后立即显示，无需等云端 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-25 17:45（修复：识别“所有开播政务媒体 / 打底开启”兜底策略 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -2791,7 +2791,7 @@
         const out = [];
         clauses.forEach(function (clause) {
             // 必须是「基础打底 / 默认兜底」语义；普通的高等级专项条款不参与
-            if (!/(兜底|默认.{0,10}(?:配置|禁言|互动)|所有开(?:互动)?直播|所有开播媒体|最低.{0,8}禁言)/.test(clause)) return;
+            if (!/(兜底|默认.{0,10}(?:配置|禁言|互动)|所有开(?:互动)?直播|所有开播|打底.{0,12}(?:禁言|互动)|最低.{0,8}禁言)/.test(clause)) return;
             let policy = '', level = 0;
             const pm = clause.match(/(\d{1,2})\s*级(?:等级)?\s*禁言\s*[+＋]\s*(?:(?:涉日)?专项)?(?:敏感词包|词包)/);
             if (pm) {
@@ -5288,7 +5288,16 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-11 23:30<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-25 17:45<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复“所有开播政务媒体”未触发兜底</b>：将所有开播、所有开播政务媒体、所有开播媒体视为同一语义；同时识别“打底开启 N 级禁言＋词包”。</li>
+                <li><b>支持破折号日期范围</b>：如“12月24日—26日”正确识别为 24 日至 26 日全天；同时存在先审后发与 1 级禁言时，优先执行更高等级的先审后发。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item hot">
+        <div class="cl-date">2026-12-11 23:30</div>
         <div class="cl-body">
             <ul>
                 <li><b>荧光标注不再等待云端</b>：划选后点击「标注」或点荧光取消，界面立即更新；后台同步成功再确认。同步失败会自动撤回，避免误以为已共享。</li>
