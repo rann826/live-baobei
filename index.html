@@ -428,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-25 19:35（修复：三大家先审后发不再误提升为全局兜底 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-31 23:50（修复：云端通道抖动时自动切本地代理，检查不再报 Failed to fetch · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -4052,6 +4052,7 @@
     const LOCAL_PORTS = [8787, 8788, 8789, 8790, 8791]; // 端口被占用时服务会自动顺延
     let LOCAL_PROXY = 'http://127.0.0.1:8787';
     let localProxyOK = false;
+    let cloudProxyOK = false;
     // 云端模式：页面由云端 Python 服务托管，同域 /proxy 即为转发代理，无需本机代理
     const isCloud = (location.protocol === 'http:' || location.protocol === 'https:')
         && location.hostname !== 'localhost' && location.hostname !== '127.0.0.1' && location.hostname !== '';
@@ -4065,7 +4066,10 @@
     function proxyUrl(u) {
         // 云端统一走「根路径 + api 参数」，不再依赖 /proxy 子路径。
         // 原因：腾讯云函数只配一条 "/" 规则最省事，子路径忘了配就会 404。
-        if (isCloud) return apiBase() + '/?api=proxy&url=' + encodeURIComponent(u);
+        if (isCloud) {
+            if (!cloudProxyOK && localProxyOK) return LOCAL_PROXY + '/?url=' + encodeURIComponent(u);
+            return apiBase() + '/?api=proxy&url=' + encodeURIComponent(u);
+        }
         return LOCAL_PROXY + '/?url=' + encodeURIComponent(u);
     }
     // 跨域抓取：本机代理 → 直连 → 多个公共代理兜底（任一可用即可）；allorigins /get 返回 JSON 包裹需解包
@@ -4102,7 +4106,11 @@
     // validate：传入校验回调（用解析结果验证），验证通过的通道才算成功；全部失败时返回第一个非空结果兜底
     async function fetchPageText(url, validate, opts) {
         const timeout = (opts && opts.timeout) || 25000;
-        const plans = FETCH_PLANS.slice(0, (opts && opts.maxPlans) || FETCH_PLANS.length);
+        let plans = FETCH_PLANS.slice(0, (opts && opts.maxPlans) || FETCH_PLANS.length);
+        // 云端偶发被公司网络拦截时，自动补一条本机代理通道（若已启动）
+        if (isCloud && localProxyOK) {
+            plans = [{ type: 'html', build: u => LOCAL_PROXY + '/?url=' + encodeURIComponent(u) }].concat(plans);
+        }
         let lastErr = null, firstNonEmpty = null;
         for (const plan of plans) {
             try {
@@ -4465,28 +4473,47 @@
             proxyStatusEl.innerHTML = '⏳ 正在检测云端通道…';
             proxyStatusEl.className = 'proxy-status off';
             localProxyOK = false;
+            cloudProxyOK = false;
             try {
-                const res = await fetchWithTimeout(apiBase() + '/?api=ping&t=' + Date.now(), 8000);
+                const res = await fetchWithTimeout(apiBase() + '/?api=ping&t=' + Date.now(), 5000);
                 if (res && res.ok) {
                     const txt = await res.text();
                     // 必须校验内容而不是只看 HTTP 200：纯静态托管下 "/?api=ping"
                     // 会把 index.html 原样返回（同样是 200），只有真后端才返回纯文本 OK。
-                    if (txt.trim() === 'OK') {
-                        localProxyOK = true;
-                        LOCAL_PROXY = apiBase() + '/?api=proxy';
-                    }
+                    if (txt.trim() === 'OK') cloudProxyOK = true;
                 }
-            } catch (e) { /* 无后端即视为纯静态版 */ }
-            if (localProxyOK) {
-                proxyStatusEl.innerHTML = '☁️ 云端通道已连接 —— 链接识别与一键核对均走云端通道，无需本机代理';
-                proxyStatusEl.className = 'proxy-status ok';
+            } catch (e) { /* 云端被拦截或暂时不可达 */ }
+            // 云端正常时也快速发现本机代理，供互动实测与云端抖动时自动接管
+            const localProbe = await Promise.all(LOCAL_PORTS.map(async port => {
+                const base = 'http://127.0.0.1:' + port;
+                try {
+                    const r = await fetchWithTimeout(base + '/ping', 900);
+                    if (r && r.ok) return base;
+                } catch (e) {}
+                return '';
+            }));
+            const found = localProbe.find(Boolean);
+            if (found) { localProxyOK = true; LOCAL_PROXY = found; }
+            if (cloudProxyOK || localProxyOK) {
                 setNetworkFeatures(true);
-                if (manual) showToast('☁️ 云端通道已连接');
+                if (cloudProxyOK && localProxyOK) {
+                    proxyStatusEl.innerHTML = '☁️ 云端通道已连接 · ✅ 本地代理备用（端口 ' + LOCAL_PROXY.split(':').pop() + '）—— 云端抖动时自动切本机';
+                    proxyStatusEl.className = 'proxy-status ok';
+                    if (manual) showToast('☁️ 云端通道已连接，本地代理可作备用');
+                } else if (cloudProxyOK) {
+                    proxyStatusEl.innerHTML = '☁️ 云端通道已连接 —— 链接识别与一键核对走云端；若公司网络拦截，可启动本地代理自动接管';
+                    proxyStatusEl.className = 'proxy-status ok';
+                    if (manual) showToast('☁️ 云端通道已连接');
+                } else {
+                    proxyStatusEl.innerHTML = '✅ 云端当前不可达，已自动切到本地代理（端口 ' + LOCAL_PROXY.split(':').pop() + '）—— 检查可正常使用';
+                    proxyStatusEl.className = 'proxy-status ok';
+                    if (manual) showToast('已切到本地代理');
+                }
             } else {
-                proxyStatusEl.innerHTML = '📄 <b>纯静态版（无服务端）</b> —— 解析、生成报备、一键复制<b>全部可用</b>；<br>链接识别与一键核对需要服务端通道，此版本不可用。需要核对请用本地安装包，或用「📄 手动粘贴源码」离线解析。';
+                proxyStatusEl.innerHTML = '⚠️ <b>云端通道暂时连不上，且未检测到本地代理</b> —— 解析、生成报备仍可用；<br>请双击「<b>后台静默启动.vbs</b>」启动本地代理后点「♻️ 重新检测」，即可继续检查。';
                 proxyStatusEl.className = 'proxy-status off';
                 setNetworkFeatures(false);
-                if (manual) showToast('当前为纯静态版，核对功能不可用', 'error');
+                if (manual) showToast('云端不可达，请启动本地代理', 'error');
             }
             return;
         }
@@ -4797,25 +4824,45 @@
     // 通过本地代理（兜底公共代理）调用 bilibili get_info，返回 {title, description, user_cover}
     async function fetchBiliRoom(roomId) {
         const api = 'https://api.live.bilibili.com/room/v1/Room/get_info?room_id=' + encodeURIComponent(roomId);
-        const plans = [
-            proxyUrl(api),
-            api,
-            'https://api.allorigins.win/raw?url=' + encodeURIComponent(api),
-            'https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(api)
-        ];
+        const enc = encodeURIComponent(api);
+        const cloud = (CLOUD_API_BASE || (isCloud ? location.origin : '')).replace(/\/+$/, '');
+        const plans = [];
+        if (localProxyOK) plans.push({ url: LOCAL_PROXY + '/?url=' + enc, timeout: 15000 });
+        if (isCloud && cloud) {
+            plans.push({ url: cloud + '/?api=proxy&url=' + enc, timeout: 15000 });
+            plans.push({ url: cloud + '/?api=proxy&url=' + enc + '&retry=' + Date.now(), timeout: 15000 });
+        } else if (!localProxyOK) {
+            plans.push({ url: LOCAL_PROXY + '/?url=' + enc, timeout: 15000 });
+        }
+        plans.push(
+            { url: api, timeout: 7000 },
+            { url: 'https://api.allorigins.win/raw?url=' + enc, timeout: 9000 },
+            { url: 'https://api.allorigins.win/get?url=' + enc, timeout: 9000, unwrap: true },
+            { url: 'https://api.codetabs.com/v1/proxy?quest=' + enc, timeout: 9000 },
+            { url: 'https://corsproxy.io/?url=' + enc, timeout: 9000 },
+            { url: 'https://r.jina.ai/http://api.live.bilibili.com/room/v1/Room/get_info?room_id=' + encodeURIComponent(roomId), timeout: 12000 }
+        );
         let lastErr = null;
-        for (const url of plans) {
+        const seen = {};
+        for (const plan of plans) {
+            if (seen[plan.url]) continue;
+            seen[plan.url] = true;
             try {
-                const res = await fetchWithTimeout(url, 25000);
+                const res = await fetchWithTimeout(plan.url, plan.timeout);
                 if (!res.ok) { lastErr = new Error('HTTP ' + res.status); continue; }
-                const text = await res.text();
+                let text = await res.text();
+                if (plan.unwrap) { try { const w = JSON.parse(text); text = (w && w.contents) || ''; } catch (e) { text = ''; } }
                 if (!text) { lastErr = new Error('返回为空'); continue; }
                 const d = JSON.parse(text);
-                if (d && d.code === 0 && d.data) return d.data;
+                if (d && d.code === 0 && d.data) {
+                    if (isCloud) { cloudProxyOK = true; }
+                    return d.data;
+                }
                 lastErr = new Error('接口返回异常（code ' + (d && d.code) + '）');
             } catch (e) { lastErr = e; }
         }
-        throw lastErr || new Error('无法获取直播间信息');
+        if (isCloud) cloudProxyOK = false;
+        throw new Error('云端/本地代理均不可达，请启动本地代理后重试（' + ((lastErr && lastErr.message) || '网络错误') + '）');
     }
     // （已移除扫码登录：互动开/关 观众端接口不返回，登录对检查无实际作用）
 
@@ -4841,6 +4888,8 @@
         try {
             const api = 'https://api.bilibili.com/x/web-interface/card?mid=' + encodeURIComponent(uid) + '&photo=false';
             const plans = [proxyUrl(api), api];
+            if (localProxyOK) plans.splice(1, 0, LOCAL_PROXY + '/?url=' + encodeURIComponent(api));
+            plans.push('https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(api));
             for (let i = 0; i < plans.length; i++) {
                 try {
                     const res = await fetchWithTimeout(plans[i], 15000);
@@ -5122,7 +5171,7 @@
         if (trioBtn.disabled) return;
         trioBtn.disabled = true;
         // 修复：先强制探测本地代理，避免 LOCAL_PROXY 还是默认 8787 时第一通道就走错
-        if (!localProxyOK) await probeLocalProxy(false);
+        if (!localProxyOK && !cloudProxyOK) await probeLocalProxy(false);
         trioStatus.textContent = '正在获取三个直播间信息…';
         trioStatus.className = 'check-status loading';
         trioResult.style.display = 'none';
@@ -5180,7 +5229,7 @@
         if (!roomId) { showToast('请输入直播间链接或房间号', 'error'); return; }
         if (specCheckBtn.disabled) return;
         // 修复：先强制探测本地代理，避免 LOCAL_PROXY 还是默认 8787 时第一通道就走错
-        if (!localProxyOK) await probeLocalProxy(false);
+        if (!localProxyOK && !cloudProxyOK) await probeLocalProxy(false);
         specCheckBtn.disabled = true;
         specStatus.textContent = '正在获取直播间信息…';
         specStatus.className = 'check-status loading';
@@ -5224,7 +5273,7 @@
         if (!roomId && ROOM_TABLE[currentAccount]) roomId = String(ROOM_TABLE[currentAccount]);
         if (!roomId) { showToast('未找到该账号的直播间链接', 'error'); return; }
         // 修复：先强制探测本地代理，避免 LOCAL_PROXY 还是默认 8787 时第一通道就走错
-        if (!localProxyOK) await probeLocalProxy(false);
+        if (!localProxyOK && !cloudProxyOK) await probeLocalProxy(false);
         checkAccountName.textContent = currentAccount;
         if (checkJump) checkJump.href = acct ? acct.url : getAccountUrl();
         checkStatus.textContent = '正在获取直播间信息…';
@@ -5289,7 +5338,17 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-25 19:35<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2026-12-31 23:50<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复“一键检查”间歇性 Failed to fetch</b>：公司网络拦截腾讯云函数时，检测到本机代理会自动切换，不再检查失败。</li>
+                <li><b>多通道兜底</b>：一键检查、央视三兄弟、指定直播间检查均支持本机代理接管；云端正常时也会自动发现本机代理作为备用。</li>
+                <li><b>云端与本机都不可达时</b>：明确提示启动本地代理，不再只显示模糊的 Failed to fetch。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item hot">
+        <div class="cl-date">2026-12-25 19:35</div>
         <div class="cl-body">
             <ul>
                 <li><b>修正全量兜底范围</b>：“三大家所有开播先审后发”属于限定账号策略，不再作为所有政务媒体的全局兜底。</li>
