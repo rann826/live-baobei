@@ -428,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2026-12-31 23:50（修复：云端通道抖动时自动切本地代理，检查不再报 Failed to fetch · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2027-01-01 18:45（修复：纯净/黑名单模式检测自动接管本地代理，不再一直判失败 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -2695,6 +2695,12 @@
         pureModeFailed = false;
         pureModeState = null;      // 切到新账号先清空判定，绝不沿用上一个账号的结论
         updateMediaPickUI();
+        // 云端被拦截时，本机代理往往是在页面打开之后才启动的：检测前主动扫一次端口，
+        // 避免本地代理明明在跑、模式检测却只走云端通道而一直失败
+        if (isCloud && !localProxyOK && !cloudProxyOK) {
+            await scanLocalProxy(900);
+            if (token !== pureModeToken) return;
+        }
         // 两通道并行竞速（2026-11-06 提速）：
         //   通道 A 房间数据接口 —— 本机代理直通时 <2s，最准；云端 IP 会 -352，故只试前 2 个通道快速落败
         //   通道 B 房间页面内嵌数据 —— 云端 SCF 兜底，约 5~8s
@@ -4112,9 +4118,13 @@
             plans = [{ type: 'html', build: u => LOCAL_PROXY + '/?url=' + encodeURIComponent(u) }].concat(plans);
         }
         let lastErr = null, firstNonEmpty = null;
+        const seenPlan = {};
         for (const plan of plans) {
             try {
-                const res = await fetchWithTimeout(plan.build(url), timeout);
+                const pUrl = plan.build(url);
+                if (seenPlan[pUrl]) continue;
+                seenPlan[pUrl] = 1;
+                const res = await fetchWithTimeout(pUrl, timeout);
                 if (!res.ok) { lastErr = new Error('HTTP ' + res.status); continue; }
                 let text = await res.text();
                 if (plan.unwrap) { try { const d = JSON.parse(text); text = (d && d.contents) || ''; } catch (e) { text = ''; } }
@@ -4462,6 +4472,21 @@
             }
         });
     }
+    // 并行扫描本机代理端口 8787-8791，返回可用基地址（找不到返回 ''）
+    async function scanLocalProxy(ms) {
+        const probeMs = ms || 900;
+        const list = await Promise.all(LOCAL_PORTS.map(async port => {
+            const base = 'http://127.0.0.1:' + port;
+            try {
+                const r = await fetchWithTimeout(base + '/ping', probeMs);
+                if (r && r.ok) return base;
+            } catch (e) {}
+            return '';
+        }));
+        const found = list.find(Boolean) || '';
+        if (found) { localProxyOK = true; LOCAL_PROXY = found; }
+        return found;
+    }
     async function probeLocalProxy(manual) {
         if (isCloud) {
             // 云端也必须真探测：纯静态托管（GitHub Pages / COS）没有 Python 后端，
@@ -4484,16 +4509,8 @@
                 }
             } catch (e) { /* 云端被拦截或暂时不可达 */ }
             // 云端正常时也快速发现本机代理，供互动实测与云端抖动时自动接管
-            const localProbe = await Promise.all(LOCAL_PORTS.map(async port => {
-                const base = 'http://127.0.0.1:' + port;
-                try {
-                    const r = await fetchWithTimeout(base + '/ping', 900);
-                    if (r && r.ok) return base;
-                } catch (e) {}
-                return '';
-            }));
-            const found = localProbe.find(Boolean);
-            if (found) { localProxyOK = true; LOCAL_PROXY = found; }
+            const found = await scanLocalProxy(900);
+            if (found && pureModeFailed) detectPureMode();
             if (cloudProxyOK || localProxyOK) {
                 setNetworkFeatures(true);
                 if (cloudProxyOK && localProxyOK) {
@@ -4826,6 +4843,8 @@
         const api = 'https://api.live.bilibili.com/room/v1/Room/get_info?room_id=' + encodeURIComponent(roomId);
         const enc = encodeURIComponent(api);
         const cloud = (CLOUD_API_BASE || (isCloud ? location.origin : '')).replace(/\/+$/, '');
+        // 本机代理可能是在云端失效之后才启动的：每次检查前快速补扫一次端口
+        if (isCloud && !localProxyOK) await scanLocalProxy(600);
         const plans = [];
         if (localProxyOK) plans.push({ url: LOCAL_PROXY + '/?url=' + enc, timeout: 15000 });
         if (isCloud && cloud) {
@@ -5338,7 +5357,17 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2026-12-31 23:50<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2027-01-01 18:45<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复“检测直播间模式”一直失败</b>：云端通道被拦截时，纯净/黑名单自动检测现在也会自动使用本机代理。</li>
+                <li><b>本机代理晚启动也能恢复</b>：切账号检测前会自动补扫 8787-8791 端口；已判失败后启动代理点「重新检测」会自动重判。</li>
+                <li><b>检查前同样补扫本地代理</b>：云端中途失效时，一键检查自动接管。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item hot">
+        <div class="cl-date">2026-12-31 23:50</div>
         <div class="cl-body">
             <ul>
                 <li><b>修复“一键检查”间歇性 Failed to fetch</b>：公司网络拦截腾讯云函数时，检测到本机代理会自动切换，不再检查失败。</li>
