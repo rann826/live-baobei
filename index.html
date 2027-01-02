@@ -428,7 +428,7 @@
     <span class="page-sub">整段粘贴 → 自动解析 → 表单确认 → 一键复制</span>
     <span class="page-tools">
         <button class="page-board" id="boardBtn" type="button" onclick="showBoard()" title="直播专项策略一览：所有人都能上传，点开看全部">📌 专项策略</button>
-        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2027-01-01 18:45（修复：纯净/黑名单模式检测自动接管本地代理，不再一直判失败 · 点此看完整日志）</span>
+        <span class="page-build" id="pageBuild" onclick="showChangelog()" title="点击查看完整更新日志">🆕 2027-01-02 23:45（修复：云端探测偶发超时后被锁死，按钮不再禁用并每 60 秒自动重探 · 点此看完整日志）</span>
     </span>
 </div>
 <div class="app-container">
@@ -4487,20 +4487,24 @@
         if (found) { localProxyOK = true; LOCAL_PROXY = found; }
         return found;
     }
-    async function probeLocalProxy(manual) {
+    async function probeLocalProxy(manual, silent) {
         if (isCloud) {
             // 云端也必须真探测：纯静态托管（GitHub Pages / COS）没有 Python 后端，
             // /ping 会 404。此时必须降级，否则点了核对会请求不存在的 /proxy。
             const _sp = document.getElementById('startProxyBtn');
             const _rp = document.getElementById('retryProxyBtn');
             if (_sp) _sp.style.display = 'none';
-            if (_rp) _rp.style.display = 'none';
-            proxyStatusEl.innerHTML = '⏳ 正在检测云端通道…';
-            proxyStatusEl.className = 'proxy-status off';
+            // 云端模式下「重新检测」按钮必须保留：探测超时/被拦截后用户要能手动重试
+            if (_rp) { _rp.style.display = ''; _rp.textContent = '♻️ 重新检测通道'; }
+            if (!silent) {
+                proxyStatusEl.innerHTML = '⏳ 正在检测云端通道…';
+                proxyStatusEl.className = 'proxy-status off';
+            }
             localProxyOK = false;
             cloudProxyOK = false;
             try {
-                const res = await fetchWithTimeout(apiBase() + '/?api=ping&t=' + Date.now(), 5000);
+                // 云函数冷启动可能超过 5s，放宽到 9s，避免偶发超时被误判为不可达
+                const res = await fetchWithTimeout(apiBase() + '/?api=ping&t=' + Date.now(), 9000);
                 if (res && res.ok) {
                     const txt = await res.text();
                     // 必须校验内容而不是只看 HTTP 200：纯静态托管下 "/?api=ping"
@@ -4511,8 +4515,9 @@
             // 云端正常时也快速发现本机代理，供互动实测与云端抖动时自动接管
             const found = await scanLocalProxy(900);
             if (found && pureModeFailed) detectPureMode();
+            // 云端模式下按钮始终可用：探测失败不代表功能锁死，检查时还会自动重探 + 多通道兜底
+            setNetworkFeatures(true);
             if (cloudProxyOK || localProxyOK) {
-                setNetworkFeatures(true);
                 if (cloudProxyOK && localProxyOK) {
                     proxyStatusEl.innerHTML = '☁️ 云端通道已连接 · ✅ 本地代理备用（端口 ' + LOCAL_PROXY.split(':').pop() + '）—— 云端抖动时自动切本机';
                     proxyStatusEl.className = 'proxy-status ok';
@@ -4527,9 +4532,8 @@
                     if (manual) showToast('已切到本地代理');
                 }
             } else {
-                proxyStatusEl.innerHTML = '⚠️ <b>云端通道暂时连不上，且未检测到本地代理</b> —— 解析、生成报备仍可用；<br>请双击「<b>后台静默启动.vbs</b>」启动本地代理后点「♻️ 重新检测」，即可继续检查。';
+                proxyStatusEl.innerHTML = '⚠️ <b>云端通道暂时连不上，且未检测到本地代理</b> —— 解析、生成报备仍可用；<br>检查按钮仍可点（会自动重试多通道）；也可双击「<b>后台静默启动.vbs</b>」启动本地代理后点「♻️ 重新检测通道」；页面每 60 秒会自动重试云端。';
                 proxyStatusEl.className = 'proxy-status off';
-                setNetworkFeatures(false);
                 if (manual) showToast('云端不可达，请启动本地代理', 'error');
             }
             return;
@@ -4624,6 +4628,16 @@
         await fillFromInfo(info, '源码解析完成');
     });
     probeLocalProxy(false);
+    if (isCloud) {
+        // 云端探测失败不再"一锤定音"：每 60 秒静默重探，网络恢复后状态自动变绿
+        setInterval(function () { if (!cloudProxyOK) probeLocalProxy(false, true); }, 60 * 1000);
+        // 每 5 分钟刷新一次状态（云端/本地代理上下线都能反映）
+        setInterval(function () { probeLocalProxy(false, true); }, 5 * 60 * 1000);
+        window.addEventListener('online', function () { probeLocalProxy(false, true); });
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible' && !cloudProxyOK) probeLocalProxy(false, true);
+        });
+    }
 
     clearBtn.addEventListener('click', () => {
         inputTime.value=''; inputTitle.value=''; inputBody.value=''; inputPush.value=''; inputRtmp.value='';
@@ -4874,13 +4888,11 @@
                 if (!text) { lastErr = new Error('返回为空'); continue; }
                 const d = JSON.parse(text);
                 if (d && d.code === 0 && d.data) {
-                    if (isCloud) { cloudProxyOK = true; }
                     return d.data;
                 }
                 lastErr = new Error('接口返回异常（code ' + (d && d.code) + '）');
             } catch (e) { lastErr = e; }
         }
-        if (isCloud) cloudProxyOK = false;
         throw new Error('云端/本地代理均不可达，请启动本地代理后重试（' + ((lastErr && lastErr.message) || '网络错误') + '）');
     }
     // （已移除扫码登录：互动开/关 观众端接口不返回，登录对检查无实际作用）
@@ -5357,7 +5369,19 @@
     <div class="cl-sub">直播报备格式化工具 · 智能识别 v4 · 按时间倒序</div>
 
     <div class="cl-item hot">
-        <div class="cl-date">2027-01-01 18:45<span class="cl-tag">最新</span></div>
+        <div class="cl-date">2027-01-02 23:45<span class="cl-tag">最新</span></div>
+        <div class="cl-body">
+            <ul>
+                <li><b>修复“云端代理又不可用”</b>：页面打开时只探测一次云端（5 秒），一次超时就把检查按钮全部禁用且再无重试入口，看起来像一直掉线。</li>
+                <li><b>不再锁死按钮</b>：云端探测失败后检查按钮保持可点，点击时自动重探 + 多通道兜底。</li>
+                <li><b>找回「重新检测」</b>：云端模式此前把该按钮隐藏了，现在保留为「♻️ 重新检测通道」。</li>
+                <li><b>自动恢复</b>：探测超时放宽到 9 秒（防冷启动误判）；每 60 秒静默重探云端，每 5 分钟刷新状态；网络恢复/切回页面也会自动重探。</li>
+                <li><b>状态修正</b>：检查成功与否不再误改云端通道标记。</li>
+            </ul>
+        </div>
+    </div>
+    <div class="cl-item hot">
+        <div class="cl-date">2027-01-01 18:45</div>
         <div class="cl-body">
             <ul>
                 <li><b>修复“检测直播间模式”一直失败</b>：云端通道被拦截时，纯净/黑名单自动检测现在也会自动使用本机代理。</li>
